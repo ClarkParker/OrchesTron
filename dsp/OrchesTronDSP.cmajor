@@ -1,0 +1,595 @@
+/*
+    OrchesTron — a sample-ready texture & pad instrument for Amorph (Cmajor DSP).
+
+    Goal: "the perfect machine for incredible orchestral pads, textures, drones
+    and atmospheres" — built from CC0 source material (VCSL) once Amorph's sample
+    binding lands, and fully playable TODAY from its built-in synthesis core.
+
+    -------------------------------------------------------------------------
+    WHY IT IS BUILT THIS WAY
+    -------------------------------------------------------------------------
+    Amorph's external-sample binding ("externals" -> .wav) arrives in the next
+    beta. So this shipping v0.1 DSP depends on NO host feature that is not already
+    live: every sound here comes from the built-in Ensemble source and the global
+    Granular cloud. The VCSL multisample player is a separate, drop-in module
+    (dsp/SamplerEngine.cmajor + tools/vcsl_build.py) that feeds the SAME granular
+    ring buffer the moment Amorph can bind externals — see docs/SAMPLES_IN_AMORPH.md.
+
+    -------------------------------------------------------------------------
+    SIGNAL FLOW
+    -------------------------------------------------------------------------
+        midiIn -> 24 voices (Ensemble osc bank · per-voice TPT-SVF · Amp ADSR)
+                       | sum
+                       v
+                   global ring buffer --> Granular cloud (grain pool)
+                       |                        |
+                       +-- dry --+-- blend -----+
+                                 v
+                         Chorus > Plate Reverb > Saturate/Tilt > Width > Level > out
+
+    Modulation: LFO1, LFO2, a Mod-Envelope, velocity and key-track feed a
+    modulation matrix (hard-wired musical routes + 2 user-assignable slots).
+
+    -------------------------------------------------------------------------
+    CONVENTIONS (verified against the Amorph dev-kit, docs/02_DSP_CMAJOR.md)
+    -------------------------------------------------------------------------
+      · no `double` (use float64); cast sin/cos/tan/tanh/pow/sqrt results to float
+      · fixed-size arrays only; index with .at(i); avoid prefix ++/--
+      · `out <- ...` and `advance()` once per loop, unconditionally
+      · clamp cutoff < sr*0.45; guard log/sqrt/division; keep feedback < 1.0
+      · parameters are param1..paramN — the NUMBER is the DSP<->UI contract
+*/
+
+processor OrchesTron [[ main ]]
+{
+    input  event std::midi::Message midiIn;
+    output stream float<2> out;
+    output event  float    levelOut [[ name: "Out" ]];   // metered, throttled
+
+    //========================================================================
+    // PARAMETERS  (param1..param42 — keep numbering stable; it is the contract)
+    //========================================================================
+    input event float param1  [[ name: "Engine",     min: 0.0,  max: 2.0,    init: 0.0,   text: "Ensemble|Granular|Blend", step: 1.0 ]];
+    input event float param2  [[ name: "Character",  min: 0.0,  max: 1.0,    init: 0.4 ]];
+    input event float param3  [[ name: "Texture",    min: 0.0,  max: 1.0,    init: 0.5 ]];
+
+    input event float param4  [[ name: "Coarse",     min: -24.0, max: 24.0,  init: 0.0,   unit: "st", step: 1.0 ]];
+    input event float param5  [[ name: "Fine",       min: -50.0, max: 50.0,  init: 0.0,   unit: "ct" ]];
+    input event float param6  [[ name: "Glide",      min: 0.0,  max: 2000.0, init: 0.0,   unit: "ms" ]];
+
+    input event float param7  [[ name: "Attack",     min: 1.0,  max: 8000.0, init: 600.0, unit: "ms" ]];
+    input event float param8  [[ name: "Decay",      min: 1.0,  max: 8000.0, init: 1200.0,unit: "ms" ]];
+    input event float param9  [[ name: "Sustain",    min: 0.0,  max: 1.0,    init: 0.85 ]];
+    input event float param10 [[ name: "Release",    min: 1.0,  max: 12000.0,init: 2500.0,unit: "ms" ]];
+
+    input event float param11 [[ name: "M.Attack",   min: 1.0,  max: 8000.0, init: 1500.0,unit: "ms" ]];
+    input event float param12 [[ name: "M.Decay",    min: 1.0,  max: 8000.0, init: 2000.0,unit: "ms" ]];
+    input event float param13 [[ name: "M.Sustain",  min: 0.0,  max: 1.0,    init: 0.5 ]];
+    input event float param14 [[ name: "M.Release",  min: 1.0,  max: 12000.0,init: 3000.0,unit: "ms" ]];
+
+    input event float param15 [[ name: "Cutoff",     min: 0.0,  max: 1.0,    init: 0.6 ]];
+    input event float param16 [[ name: "Resonance",  min: 0.0,  max: 1.0,    init: 0.15 ]];
+    input event float param17 [[ name: "Env>Cut",    min: -1.0, max: 1.0,    init: 0.3 ]];
+    input event float param18 [[ name: "KeyTrack",   min: 0.0,  max: 1.0,    init: 0.25 ]];
+
+    input event float param19 [[ name: "LFO1 Rate",  min: 0.01, max: 12.0,   init: 0.3,   unit: "Hz" ]];
+    input event float param20 [[ name: "LFO1>Pitch", min: 0.0,  max: 1.0,    init: 0.06 ]];
+    input event float param21 [[ name: "LFO1 Shape", min: 0.0,  max: 3.0,    init: 0.0,   text: "Sine|Tri|Saw|S&H", step: 1.0 ]];
+
+    input event float param22 [[ name: "LFO2 Rate",  min: 0.01, max: 12.0,   init: 0.12,  unit: "Hz" ]];
+    input event float param23 [[ name: "LFO2>Cut",   min: 0.0,  max: 1.0,    init: 0.2 ]];
+
+    input event float param24 [[ name: "Grain Size", min: 10.0, max: 400.0,  init: 120.0, unit: "ms" ]];
+    input event float param25 [[ name: "Density",    min: 0.0,  max: 1.0,    init: 0.6 ]];
+    input event float param26 [[ name: "Spray",      min: 0.0,  max: 1.0,    init: 0.4 ]];
+    input event float param27 [[ name: "Grain Pitch",min: -12.0,max: 12.0,   init: 0.0,   unit: "st" ]];
+    input event float param28 [[ name: "Scan",       min: 0.0,  max: 1.0,    init: 0.0 ]];
+
+    input event float param29 [[ name: "Chorus",     min: 0.0,  max: 1.0,    init: 0.35 ]];
+    input event float param30 [[ name: "Rev Size",   min: 0.0,  max: 1.0,    init: 0.7 ]];
+    input event float param31 [[ name: "Rev Mix",    min: 0.0,  max: 1.0,    init: 0.35 ]];
+    input event float param32 [[ name: "Drive",      min: 0.0,  max: 1.0,    init: 0.1 ]];
+    input event float param33 [[ name: "Tilt",       min: -1.0, max: 1.0,    init: 0.0 ]];
+
+    input event float param34 [[ name: "Unison",     min: 1.0,  max: 4.0,    init: 2.0,   step: 1.0 ]];
+    input event float param35 [[ name: "Detune",     min: 0.0,  max: 1.0,    init: 0.3 ]];
+    input event float param36 [[ name: "Width",      min: 0.0,  max: 1.0,    init: 0.8 ]];
+    input event float param37 [[ name: "Level",      min: -24.0,max: 6.0,    init: -8.0,  unit: "dB" ]];
+
+    input event float param38 [[ name: "Mod1 Src",   min: 0.0,  max: 4.0,    init: 0.0,   text: "LFO1|LFO2|ModEnv|Vel|Key", step: 1.0 ]];
+    input event float param39 [[ name: "Mod1 Dst",   min: 0.0,  max: 4.0,    init: 0.0,   text: "Pitch|Cutoff|Texture|Scan|Level", step: 1.0 ]];
+    input event float param40 [[ name: "Mod1 Amt",   min: -1.0, max: 1.0,    init: 0.0 ]];
+    input event float param41 [[ name: "Mod2 Src",   min: 0.0,  max: 4.0,    init: 1.0,   text: "LFO1|LFO2|ModEnv|Vel|Key", step: 1.0 ]];
+    input event float param42 [[ name: "Mod2 Dst",   min: 0.0,  max: 4.0,    init: 2.0,   text: "Pitch|Cutoff|Texture|Scan|Level", step: 1.0 ]];
+
+    //========================================================================
+    // PARAMETER STATE (step 2) + HANDLERS (step 3)
+    //========================================================================
+    float engineMode = 0.0f, character = 0.4f, texture = 0.5f;
+    float coarse = 0.0f, fine = 0.0f, glideMs = 0.0f;
+    float aAtk = 600.0f, aDec = 1200.0f, aSus = 0.85f, aRel = 2500.0f;
+    float mAtk = 1500.0f, mDec = 2000.0f, mSus = 0.5f, mRel = 3000.0f;
+    float cutoff = 0.6f, reso = 0.15f, envCut = 0.3f, keyTrk = 0.25f;
+    float lfo1Rate = 0.3f, lfo1Pitch = 0.06f, lfo1Shape = 0.0f;
+    float lfo2Rate = 0.12f, lfo2Cut = 0.2f;
+    float grainMs = 120.0f, density = 0.6f, spray = 0.4f, grainPitch = 0.0f, scan = 0.0f;
+    float chorusAmt = 0.35f, revSize = 0.7f, revMix = 0.35f, drive = 0.1f, tilt = 0.0f;
+    int   unison = 2;
+    float detune = 0.3f, width = 0.8f, levelDb = -8.0f;
+    int   mod1Src = 0, mod1Dst = 0; float mod1Amt = 0.0f;
+    int   mod2Src = 1, mod2Dst = 2; float mod2Amt = 0.0f;
+
+    event param1  (float v) { engineMode = clamp (v, 0.0f, 2.0f); }
+    event param2  (float v) { character  = clamp (v, 0.0f, 1.0f); }
+    event param3  (float v) { texture    = clamp (v, 0.0f, 1.0f); }
+    event param4  (float v) { coarse     = clamp (v, -24.0f, 24.0f); }
+    event param5  (float v) { fine       = clamp (v, -50.0f, 50.0f); }
+    event param6  (float v) { glideMs    = clamp (v, 0.0f, 2000.0f); }
+    event param7  (float v) { aAtk = clamp (v, 1.0f, 8000.0f); }
+    event param8  (float v) { aDec = clamp (v, 1.0f, 8000.0f); }
+    event param9  (float v) { aSus = clamp (v, 0.0f, 1.0f); }
+    event param10 (float v) { aRel = clamp (v, 1.0f, 12000.0f); }
+    event param11 (float v) { mAtk = clamp (v, 1.0f, 8000.0f); }
+    event param12 (float v) { mDec = clamp (v, 1.0f, 8000.0f); }
+    event param13 (float v) { mSus = clamp (v, 0.0f, 1.0f); }
+    event param14 (float v) { mRel = clamp (v, 1.0f, 12000.0f); }
+    event param15 (float v) { cutoff = clamp (v, 0.0f, 1.0f); }
+    event param16 (float v) { reso   = clamp (v, 0.0f, 1.0f); }
+    event param17 (float v) { envCut = clamp (v, -1.0f, 1.0f); }
+    event param18 (float v) { keyTrk = clamp (v, 0.0f, 1.0f); }
+    event param19 (float v) { lfo1Rate  = clamp (v, 0.01f, 12.0f); }
+    event param20 (float v) { lfo1Pitch = clamp (v, 0.0f, 1.0f); }
+    event param21 (float v) { lfo1Shape = clamp (v, 0.0f, 3.0f); }
+    event param22 (float v) { lfo2Rate  = clamp (v, 0.01f, 12.0f); }
+    event param23 (float v) { lfo2Cut   = clamp (v, 0.0f, 1.0f); }
+    event param24 (float v) { grainMs = clamp (v, 10.0f, 400.0f); }
+    event param25 (float v) { density = clamp (v, 0.0f, 1.0f); }
+    event param26 (float v) { spray   = clamp (v, 0.0f, 1.0f); }
+    event param27 (float v) { grainPitch = clamp (v, -12.0f, 12.0f); }
+    event param28 (float v) { scan    = clamp (v, 0.0f, 1.0f); }
+    event param29 (float v) { chorusAmt = clamp (v, 0.0f, 1.0f); }
+    event param30 (float v) { revSize = clamp (v, 0.0f, 1.0f); }
+    event param31 (float v) { revMix  = clamp (v, 0.0f, 1.0f); }
+    event param32 (float v) { drive   = clamp (v, 0.0f, 1.0f); }
+    event param33 (float v) { tilt    = clamp (v, -1.0f, 1.0f); }
+    event param34 (float v) { unison  = int (clamp (v, 1.0f, 4.0f)); }
+    event param35 (float v) { detune  = clamp (v, 0.0f, 1.0f); }
+    event param36 (float v) { width   = clamp (v, 0.0f, 1.0f); }
+    event param37 (float v) { levelDb = clamp (v, -24.0f, 6.0f); }
+    event param38 (float v) { mod1Src = int (clamp (v, 0.0f, 4.0f)); }
+    event param39 (float v) { mod1Dst = int (clamp (v, 0.0f, 4.0f)); }
+    event param40 (float v) { mod1Amt = clamp (v, -1.0f, 1.0f); }
+    event param41 (float v) { mod2Src = int (clamp (v, 0.0f, 4.0f)); }
+    event param42 (float v) { mod2Dst = int (clamp (v, 0.0f, 4.0f)); }
+
+    //========================================================================
+    // CONSTANTS
+    //========================================================================
+    let MAX_VOICES = 24;
+    let RING_LEN   = 131072;     // power of two: ~2.7 s @ 48k (granular source)
+    let RING_MASK  = 131071;
+    let MAX_GRAINS = 24;
+    let UNI        = 4;          // ensemble detuned layers per voice
+    let CHO_LEN    = 4096;
+    let CHO_MASK   = 4095;
+    let PI         = float (twoPi) * 0.5f;
+    // reverb delay-line lengths (samples @ ~44.1k; coprime, Schroeder-ish)
+    let RC1 = 1116; let RC2 = 1188; let RC3 = 1277; let RC4 = 1356;
+    let RA1 = 556;  let RA2 = 441;
+
+    //========================================================================
+    // VOICE
+    //========================================================================
+    struct Voice
+    {
+        int       noteNumber;
+        float     targetFreq;
+        float     freq;
+        float     velocity;
+        float64[UNI] phase;
+        float     ampEnv;
+        float     modEnv;
+        int       ampStage;     // 0 idle 1 atk 2 dec 3 sus 4 rel
+        int       modStage;
+        float     ic1;          // SVF state (band)
+        float     ic2;          // SVF state (low)
+        int       age;
+        bool      active;
+    }
+    Voice[MAX_VOICES] voices;
+
+    //========================================================================
+    // GRAIN
+    //========================================================================
+    struct Grain
+    {
+        bool    active;
+        float64 readPos;
+        float64 inc;
+        float   pos;            // 0..1 window phase
+        float   step;
+        float   panL;
+        float   panR;
+    }
+    Grain[MAX_GRAINS] grains;
+
+    //========================================================================
+    // STATE
+    //========================================================================
+    float[RING_LEN] ring;
+    int   ringWrite = 0;
+
+    float64 lfo1Phase = 0.0;
+    float64 lfo2Phase = 0.0;
+    std::random::RNG rng;
+    float   shVal1 = 0.0f;
+    float   grainTimer = 0.0f;
+
+    // matrix source averages carried one sample (avoids loop ordering issues)
+    float mModEnvAvg = 0.0f, mVelAvg = 0.0f, mKeyAvg = 0.0f;
+
+    // chorus
+    float[CHO_LEN] choBufL;
+    float[CHO_LEN] choBufR;
+    int   choWrite = 0;
+    float64 choPhase = 0.0;
+
+    // plate reverb
+    float[RC1] rc1; float[RC2] rc2; float[RC3] rc3; float[RC4] rc4;
+    int   i1 = 0, i2 = 0, i3 = 0, i4 = 0;
+    float z1 = 0.0f, z2 = 0.0f, z3 = 0.0f, z4 = 0.0f;
+    float[RA1] ra1; float[RA2] ra2;
+    int   j1 = 0, j2 = 0;
+
+    float tiltLpL = 0.0f, tiltLpR = 0.0f;
+
+    int   meterCount = 0;
+    float meterAcc = 0.0f;
+
+    //========================================================================
+    // HELPERS (processor scope only)
+    //========================================================================
+    int findVoice()
+    {
+        int oldest = 0; int maxAge = -1;
+        for (int i = 0; i < MAX_VOICES; i += 1)
+        {
+            if (! voices.at(i).active && voices.at(i).ampEnv < 0.0005f)
+                return i;
+            if (voices.at(i).age > maxAge) { maxAge = voices.at(i).age; oldest = i; }
+        }
+        return oldest;
+    }
+
+    float adsrStep (float env, int stage, float atkInc, float decInc, float sus, float relInc)
+    {
+        if (stage == 1)      { let e = env + atkInc; return e >= 1.0f ? 1.0f : e; }
+        else if (stage == 2) { let e = env - decInc; return e <= sus  ? sus  : e; }
+        else if (stage == 3) { return sus; }
+        else if (stage == 4) { let e = env - relInc; return e <= 0.0f ? 0.0f : e; }
+        return env;
+    }
+
+    float lfoValue (float64 ph, float shape)
+    {
+        let p = float (ph);
+        if (shape < 0.5f)       return float (sin (ph * float64 (twoPi)));
+        else if (shape < 1.5f)  return p < 0.5f ? p * 4.0f - 1.0f : 3.0f - p * 4.0f;
+        else if (shape < 2.5f)  return p * 2.0f - 1.0f;
+        return shVal1;
+    }
+
+    float softClip (float x, float amt)
+    {
+        let d = 1.0f + amt * 8.0f;
+        return float (tanh (float64 (x * d))) / float (tanh (float64 (d)));
+    }
+
+    float ratioFromSemis (float semis)
+    {
+        return float (pow (2.0, float64 (semis) / 12.0));
+    }
+
+    float readRing (float64 idx)
+    {
+        let n = float64 (RING_LEN);
+        var p = idx;
+        while (p <  0.0) p += n;
+        while (p >= n)   p -= n;
+        let i0 = int (p);
+        let frac = float (p - float64 (i0));
+        let a = ring.at (i0 & RING_MASK);
+        let b = ring.at ((i0 + 1) & RING_MASK);
+        return a * (1.0f - frac) + b * frac;
+    }
+
+    float modSource (int src, float lfo1, float lfo2, float modE, float vel, float key)
+    {
+        if (src == 0) return lfo1;
+        if (src == 1) return lfo2;
+        if (src == 2) return modE * 2.0f - 1.0f;
+        if (src == 3) return vel  * 2.0f - 1.0f;
+        return key * 2.0f - 1.0f;
+    }
+
+    //========================================================================
+    // MIDI
+    //========================================================================
+    event midiIn (std::midi::Message msg)
+    {
+        if (msg.isNoteOn() && msg.getVelocity() > 0)
+        {
+            let nn = msg.getNoteNumber();
+            let v  = findVoice();
+            let f  = float (std::notes::noteToFrequency (clamp (nn, 0, 127)));
+            voices.at(v).noteNumber = nn;
+            voices.at(v).targetFreq = f;
+            if (! voices.at(v).active || glideMs < 1.0f)
+                voices.at(v).freq = f;
+            voices.at(v).velocity = msg.getFloatVelocity();
+            for (int u = 0; u < UNI; u += 1)
+                voices.at(v).phase.at(u) = float64 (u) * 0.25;
+            if (! voices.at(v).active) { voices.at(v).ampEnv = 0.0f; voices.at(v).modEnv = 0.0f; }
+            voices.at(v).ampStage = 1;
+            voices.at(v).modStage = 1;
+            voices.at(v).age      = 0;
+            voices.at(v).active   = true;
+        }
+        else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+        {
+            let nn = msg.getNoteNumber();
+            for (int i = 0; i < MAX_VOICES; i += 1)
+                if (voices.at(i).active && voices.at(i).noteNumber == nn)
+                {
+                    voices.at(i).ampStage = 4;
+                    voices.at(i).modStage = 4;
+                }
+        }
+    }
+
+    //========================================================================
+    // MAIN
+    //========================================================================
+    void main()
+    {
+        rng.seed (int64 (processor.id));
+
+        loop
+        {
+            let sr = float (processor.frequency);
+            let dt = float (processor.period);
+
+            let atkInc  = dt / (aAtk * 0.001f);
+            let decInc  = dt / (aDec * 0.001f);
+            let relInc  = dt / (aRel * 0.001f);
+            let mAtkInc = dt / (mAtk * 0.001f);
+            let mDecInc = dt / (mDec * 0.001f);
+            let mRelInc = dt / (mRel * 0.001f);
+            let glideCoef = glideMs < 1.0f ? 1.0f : clamp (dt / (glideMs * 0.001f), 0.0f, 1.0f);
+
+            // ---- LFOs ----
+            lfo1Phase += float64 (lfo1Rate) * processor.period;
+            if (lfo1Phase >= 1.0) { lfo1Phase -= 1.0; shVal1 = rng.getBipolar(); }
+            lfo2Phase += float64 (lfo2Rate) * processor.period;
+            if (lfo2Phase >= 1.0) lfo2Phase -= 1.0;
+            let lfo1 = lfoValue (lfo1Phase, lfo1Shape);
+            let lfo2 = lfoValue (lfo2Phase, 0.0f);
+
+            // ---- mod matrix (uses previous-sample averages; 1-sample latency) ----
+            float pitchMatrix = 0.0f, cutMatrix = 0.0f, texMod = 0.0f, scanMod = 0.0f, lvlMod = 0.0f;
+            let s1 = modSource (mod1Src, lfo1, lfo2, mModEnvAvg, mVelAvg, mKeyAvg) * mod1Amt;
+            if      (mod1Dst == 0) pitchMatrix += s1;
+            else if (mod1Dst == 1) cutMatrix   += s1;
+            else if (mod1Dst == 2) texMod      += s1;
+            else if (mod1Dst == 3) scanMod     += s1;
+            else                   lvlMod       += s1;
+            let s2 = modSource (mod2Src, lfo1, lfo2, mModEnvAvg, mVelAvg, mKeyAvg) * mod2Amt;
+            if      (mod2Dst == 0) pitchMatrix += s2;
+            else if (mod2Dst == 1) cutMatrix   += s2;
+            else if (mod2Dst == 2) texMod      += s2;
+            else if (mod2Dst == 3) scanMod     += s2;
+            else                   lvlMod       += s2;
+
+            let detCents = detune * 18.0f;
+            let charBright = 0.2f + character * 0.8f;
+            let pitchSemis = coarse + fine * 0.01f + lfo1 * lfo1Pitch * 2.0f + pitchMatrix * 12.0f;
+            let pitchRatio = ratioFromSemis (pitchSemis);
+
+            // ---- voices -> dry ----
+            float dry = 0.0f;
+            float modEnvAvg = 0.0f, velAvg = 0.0f, keyAvg = 0.0f; int nAct = 0;
+
+            for (int i = 0; i < MAX_VOICES; i += 1)
+            {
+                if (! voices.at(i).active && voices.at(i).ampEnv < 0.0005f)
+                    continue;
+
+                voices.at(i).age += 1;
+                nAct += 1;
+
+                voices.at(i).freq += (voices.at(i).targetFreq - voices.at(i).freq) * glideCoef;
+
+                if (voices.at(i).ampStage == 1 && voices.at(i).ampEnv >= 1.0f) voices.at(i).ampStage = 2;
+                if (voices.at(i).ampStage == 2 && voices.at(i).ampEnv <= aSus + 0.0001f) voices.at(i).ampStage = 3;
+                voices.at(i).ampEnv = adsrStep (voices.at(i).ampEnv, voices.at(i).ampStage, atkInc, decInc, aSus, relInc);
+                if (voices.at(i).ampStage == 4 && voices.at(i).ampEnv <= 0.0f) voices.at(i).active = false;
+
+                if (voices.at(i).modStage == 1 && voices.at(i).modEnv >= 1.0f) voices.at(i).modStage = 2;
+                if (voices.at(i).modStage == 2 && voices.at(i).modEnv <= mSus + 0.0001f) voices.at(i).modStage = 3;
+                voices.at(i).modEnv = adsrStep (voices.at(i).modEnv, voices.at(i).modStage, mAtkInc, mDecInc, mSus, mRelInc);
+
+                modEnvAvg += voices.at(i).modEnv;
+                velAvg    += voices.at(i).velocity;
+                keyAvg    += float (voices.at(i).noteNumber) / 127.0f;
+
+                let baseHz = clamp (voices.at(i).freq * pitchRatio, 8.0f, sr * 0.45f);
+
+                // ensemble: detuned saw/sine layers
+                float vsig = 0.0f;
+                for (int u = 0; u < UNI; u += 1)
+                {
+                    if (u >= unison) break;
+                    let spread = float (u) - float (unison - 1) * 0.5f;
+                    let cents  = spread * detCents;
+                    let hz     = clamp (baseHz * float (pow (2.0, float64 (cents) / 1200.0)), 8.0f, sr * 0.45f);
+                    voices.at(i).phase.at(u) += float64 (hz) * processor.period;
+                    if (voices.at(i).phase.at(u) >= 1.0) voices.at(i).phase.at(u) -= 1.0;
+                    let saw  = float (voices.at(i).phase.at(u)) * 2.0f - 1.0f;
+                    let sine = float (sin (voices.at(i).phase.at(u) * float64 (twoPi)));
+                    vsig += lerp (sine, saw, charBright);
+                }
+                vsig *= (unison > 0 ? 1.0f / float (unison) : 1.0f);
+
+                // per-voice TPT state-variable low-pass
+                let keyScale = lerp (1.0f, baseHz / 261.63f, keyTrk);
+                let envAmt = envCut * (voices.at(i).modEnv * 2.0f - 1.0f);
+                let fNorm  = clamp (cutoff + envAmt + lfo2 * lfo2Cut * 0.5f + cutMatrix, 0.02f, 1.0f);
+                let fHz    = clamp (40.0f * float (pow (2.0, float64 (fNorm) * 9.0)) * keyScale, 30.0f, sr * 0.45f);
+                let g  = float (tan (float64 (PI * fHz * dt)));
+                let kq = 1.0f / (0.5f + reso * 9.5f);                  // 1/Q
+                let a1 = 1.0f / (1.0f + g * (g + kq));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                let v3 = vsig - voices.at(i).ic2;
+                let v1 = a1 * voices.at(i).ic1 + a2 * v3;
+                let v2 = voices.at(i).ic2 + a2 * voices.at(i).ic1 + a3 * v3;
+                voices.at(i).ic1 = 2.0f * v1 - voices.at(i).ic1;
+                voices.at(i).ic2 = 2.0f * v2 - voices.at(i).ic2;
+                let lp = v2;
+
+                dry += lp * voices.at(i).ampEnv * (0.4f + voices.at(i).velocity * 0.6f);
+            }
+
+            if (nAct > 0)
+            {
+                let inv = 1.0f / float (nAct);
+                modEnvAvg *= inv; velAvg *= inv; keyAvg *= inv;
+            }
+            mModEnvAvg = modEnvAvg; mVelAvg = velAvg; mKeyAvg = keyAvg;
+
+            dry *= 0.22f;
+
+            // ---- write into global ring ----
+            ring.at (ringWrite) = dry;
+            ringWrite = (ringWrite + 1) & RING_MASK;
+
+            // ---- granular cloud ----
+            float grainOutL = 0.0f, grainOutR = 0.0f;
+            let grainSamps = clamp (grainMs * 0.001f * sr, 64.0f, float (RING_LEN / 2));
+            let spawnInterval = lerp (grainSamps, grainSamps * 0.12f, density);
+            grainTimer -= 1.0f;
+            if (grainTimer <= 0.0f)
+            {
+                grainTimer += max (32.0f, spawnInterval);
+                for (int gi = 0; gi < MAX_GRAINS; gi += 1)
+                {
+                    if (! grains.at(gi).active)
+                    {
+                        let scanPos = clamp (scan + scanMod, 0.0f, 1.0f);
+                        let back    = float (RING_LEN) * (0.05f + (1.0f - scanPos) * 0.9f);
+                        let jitter  = rng.getUnipolar() * spray * float (RING_LEN) * 0.4f;
+                        let pan     = rng.getUnipolar();
+                        grains.at(gi).active  = true;
+                        grains.at(gi).readPos = float64 (ringWrite) - float64 (back) - float64 (jitter);
+                        grains.at(gi).inc     = float64 (ratioFromSemis (grainPitch));
+                        grains.at(gi).pos     = 0.0f;
+                        grains.at(gi).step    = 1.0f / grainSamps;
+                        grains.at(gi).panL    = float (sqrt (float64 (1.0f - pan)));
+                        grains.at(gi).panR    = float (sqrt (float64 (pan)));
+                        break;
+                    }
+                }
+            }
+            for (int gi = 0; gi < MAX_GRAINS; gi += 1)
+            {
+                if (! grains.at(gi).active) continue;
+                let w = 0.5f - 0.5f * float (cos (float64 (grains.at(gi).pos) * float64 (twoPi)));
+                let s = readRing (grains.at(gi).readPos) * w;
+                grainOutL += s * grains.at(gi).panL;
+                grainOutR += s * grains.at(gi).panR;
+                grains.at(gi).readPos += grains.at(gi).inc;
+                grains.at(gi).pos     += grains.at(gi).step;
+                if (grains.at(gi).pos >= 1.0f) grains.at(gi).active = false;
+            }
+            grainOutL *= 0.5f; grainOutR *= 0.5f;
+
+            // ---- engine blend ----
+            let tex = clamp (texture + texMod, 0.0f, 1.0f);
+            float preL = 0.0f, preR = 0.0f;
+            if      (engineMode < 0.5f) { preL = dry;       preR = dry; }
+            else if (engineMode < 1.5f) { preL = grainOutL; preR = grainOutR; }
+            else                        { preL = lerp (dry, grainOutL, tex); preR = lerp (dry, grainOutR, tex); }
+
+            //================================================================
+            // FX TAIL
+            //================================================================
+            // chorus
+            choPhase += 0.6 * processor.period;
+            if (choPhase >= 1.0) choPhase -= 1.0;
+            let depth = chorusAmt * 0.012f * sr;
+            let modDL = (0.5f + 0.5f * float (sin (choPhase * float64 (twoPi)))) * depth;
+            let modDR = (0.5f + 0.5f * float (sin ((choPhase + 0.25) * float64 (twoPi)))) * depth;
+            choBufL.at (choWrite) = preL;
+            choBufR.at (choWrite) = preR;
+            let rdL = float (choWrite) - 2.0f - modDL;
+            let rdR = float (choWrite) - 2.0f - modDR;
+            let iL = int (rdL); let iR = int (rdR);
+            let fL = rdL - float (iL); let fR = rdR - float (iR);
+            let baseL = (iL + CHO_LEN * 4) & CHO_MASK;
+            let baseR = (iR + CHO_LEN * 4) & CHO_MASK;
+            let chL = lerp (choBufL.at (baseL), choBufL.at ((baseL + 1) & CHO_MASK), fL);
+            let chR = lerp (choBufR.at (baseR), choBufR.at ((baseR + 1) & CHO_MASK), fR);
+            choWrite = (choWrite + 1) & CHO_MASK;
+            var fxL = lerp (preL, chL, chorusAmt);
+            var fxR = lerp (preR, chR, chorusAmt);
+
+            // plate reverb (4 damped combs + 2 allpass)
+            let revIn = (fxL + fxR) * 0.25f;
+            let fb    = 0.7f + revSize * 0.28f;
+            let damp  = 0.2f + (1.0f - revSize) * 0.4f;
+            let o1 = rc1.at (i1); z1 = o1 * (1.0f - damp) + z1 * damp; rc1.at (i1) = revIn + z1 * fb; i1 = (i1 + 1) % RC1;
+            let o2 = rc2.at (i2); z2 = o2 * (1.0f - damp) + z2 * damp; rc2.at (i2) = revIn + z2 * fb; i2 = (i2 + 1) % RC2;
+            let o3 = rc3.at (i3); z3 = o3 * (1.0f - damp) + z3 * damp; rc3.at (i3) = revIn + z3 * fb; i3 = (i3 + 1) % RC3;
+            let o4 = rc4.at (i4); z4 = o4 * (1.0f - damp) + z4 * damp; rc4.at (i4) = revIn + z4 * fb; i4 = (i4 + 1) % RC4;
+            var rv = (o1 + o2 + o3 + o4) * 0.25f;
+            let p1 = ra1.at (j1); ra1.at (j1) = rv + p1 * 0.5f; rv = p1 - rv * 0.5f; j1 = (j1 + 1) % RA1;
+            let p2 = ra2.at (j2); ra2.at (j2) = rv + p2 * 0.5f; rv = p2 - rv * 0.5f; j2 = (j2 + 1) % RA2;
+            fxL = lerp (fxL, fxL + rv,         revMix);
+            fxR = lerp (fxR, fxR + rv * 0.92f, revMix);
+
+            // saturation + tilt EQ
+            fxL = softClip (fxL, drive);
+            fxR = softClip (fxR, drive);
+            tiltLpL += 0.2f * (fxL - tiltLpL);
+            tiltLpR += 0.2f * (fxR - tiltLpR);
+            let lowL = tiltLpL; let highL = fxL - tiltLpL;
+            let lowR = tiltLpR; let highR = fxR - tiltLpR;
+            fxL = lowL * (1.0f - tilt * 0.6f) + highL * (1.0f + tilt * 0.6f);
+            fxR = lowR * (1.0f - tilt * 0.6f) + highR * (1.0f + tilt * 0.6f);
+
+            // width (mid/side)
+            let mid  = (fxL + fxR) * 0.5f;
+            let side = (fxL - fxR) * 0.5f * (0.5f + width);
+            fxL = mid + side;
+            fxR = mid - side;
+
+            // level
+            let gain = float (std::levels::dBtoGain (float64 (levelDb))) * clamp (1.0f + lvlMod, 0.0f, 2.0f);
+            let outL = fxL * gain;
+            let outR = fxR * gain;
+
+            // throttled meter
+            meterAcc += (abs (outL) + abs (outR)) * 0.5f;
+            meterCount += 1;
+            if (meterCount >= 1024)
+            {
+                levelOut <- meterAcc / 1024.0f;
+                meterAcc = 0.0f;
+                meterCount = 0;
+            }
+
+            out <- float<2> (outL, outR);
+            advance();
+        }
+    }
+}

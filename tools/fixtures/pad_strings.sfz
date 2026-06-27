@@ -1,0 +1,44 @@
+// Fixture mimicking a VCSL-style string-section mapping.
+// Exercises: <control> default_path, <global>, <group> inheritance,
+// note-name + numeric keys, velocity layers, loop points, tune, volume.
+
+<control>
+default_path=Strings/Sustain/
+
+<global>
+volume=-3
+loop_mode=loop_continuous
+ampeg_attack=0.2
+ampeg_release=0.6
+
+// --- soft layer (low velocity) ---
+<group>
+lovel=0
+hivel=63
+volume=-6
+
+<region>
+sample=vln_susC3_p.wav
+lokey=c3 hikey=e3 pitch_keycenter=c3
+loop_start=12000 loop_end=58000
+
+<region>
+sample=vln_susF3_p.wav
+lokey=f3 hikey=a3 pitch_keycenter=f3
+loop_start=10000 loop_end=52000
+tune=-4
+
+// --- loud layer (high velocity) ---
+<group>
+lovel=64
+hivel=127
+
+<region>
+sample=vln_susC3_f.wav
+key=48
+loop_start=8000 loop_end=49000
+
+<region>
+sample=vln_susF3_f.wav
+lokey=53 hikey=57 pitch_keycenter=53
+loop_start=9000 loop_end=51000

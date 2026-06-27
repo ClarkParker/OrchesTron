@@ -1,0 +1,178 @@
+/*
+    SamplerEngine.cmajor — OrchesTron's SFZ-driven multisample player.
+
+    *** NOT YET IN THE SHIPPING PATCH ***
+    This module reads Cmajor `external` sample arrays, which Amorph binds only
+    from its next beta onward (see docs/SAMPLES_IN_AMORPH.md). It is included here,
+    fully written, so that the day Amorph can load externals you:
+
+        1.  run  tools/sfz_to_orchestron.py yourpatch.sfz --merge-into OrchesTron.cmajorpatch
+        2.  add "dsp/SamplerEngine.cmajor" to the manifest "source" array
+        3.  call orchestron::sampler into the voice path (see integration note below)
+
+    The data layout is the contract with tools/sfz_to_orchestron.py: every field of
+    `Region` below has the SAME name as a key in the externals JSON the tool emits,
+    because Cmajor's runtime binds an external struct array by member name.
+
+    [verify-on-beta] The audio payload uses std::audio_data::Mono — confirm its
+    member names (`frames`, `sampleRate`) against the Amorph/Cmajor build you ship
+    against; they are the documented names for the std sampler ("Piano") example.
+*/
+
+namespace orchestron::sampler
+{
+    let MAX_REGIONS = 256;   // fixed cap: external arrays are sized at link time
+
+    //------------------------------------------------------------------------
+    // One SFZ <region>. Field names MUST match the externals JSON keys.
+    //------------------------------------------------------------------------
+    struct Region
+    {
+        std::audio_data::Mono source;   // the .wav, loaded by the runtime
+        int   rootNote;                 // pitch_keycenter
+        int   loKey;   int hiKey;       // key span
+        int   loVel;   int hiVel;       // velocity span
+        int   loopStart; int loopEnd;   // sample frames
+        int   loopMode;                 // 0 none, 1 continuous, 2 sustain
+        int   offset;                   // start offset (frames)
+        float tuneCents;                // fine tune
+        float volumeDb;                 // per-region gain
+        float pan;                      // -100..100 (SFZ); applied as -1..1
+        int   seqLength;  int seqPosition;  // round-robin
+    }
+
+    // Bound by the manifest:  "externals": { "orchestron::sampler::regions": [ ... ] }
+    external Region[] regions;
+
+    //------------------------------------------------------------------------
+    // Per-voice playback state.
+    //------------------------------------------------------------------------
+    struct Player
+    {
+        bool    active;
+        int     region;     // index into regions, or -1
+        float64 readPos;    // fractional frame index
+        float64 inc;        // frames advanced per host sample
+        float   gain;       // linear, from volumeDb
+        bool    looping;
+    }
+
+    // round-robin counters per key are overkill for v1; a single rolling counter
+    // gives musically-fine variation across repeated notes.
+    bool hasRegions()
+    {
+        return regions.size > 0;
+    }
+
+    // pick the region whose key+velocity span contains (note, vel) and whose
+    // round-robin position matches `rr`. Returns -1 if none.
+    int selectRegion (int note, int vel, int rr)
+    {
+        int firstMatch = -1;
+        int count = 0;
+        // first pass: how many candidates (for round-robin)
+        for (int i = 0; i < MAX_REGIONS; i += 1)
+        {
+            if (i >= regions.size) break;
+            if (note >= regions.at(i).loKey && note <= regions.at(i).hiKey
+                && vel >= regions.at(i).loVel && vel <= regions.at(i).hiVel)
+            {
+                if (firstMatch < 0) firstMatch = i;
+                count += 1;
+            }
+        }
+        if (firstMatch < 0) return -1;
+        let pick = count > 0 ? (rr % count) : 0;
+        int seen = 0;
+        for (int i = 0; i < MAX_REGIONS; i += 1)
+        {
+            if (i >= regions.size) break;
+            if (note >= regions.at(i).loKey && note <= regions.at(i).hiKey
+                && vel >= regions.at(i).loVel && vel <= regions.at(i).hiVel)
+            {
+                if (seen == pick) return i;
+                seen += 1;
+            }
+        }
+        return firstMatch;
+    }
+
+    // semitone ratio including SFZ cents tuning, mapped to a read increment that
+    // also corrects for any sample-rate mismatch between the wav and the host.
+    float64 readIncrement (Region r, int note, float64 hostRate)
+    {
+        let semis = float64 (note - r.rootNote) + float64 (r.tuneCents) / 100.0;
+        let pitch = pow (2.0, semis / 12.0);
+        let srcRate = r.source.sampleRate > 0.0 ? r.source.sampleRate : hostRate;
+        return pitch * (srcRate / hostRate);
+    }
+
+    void startNote (Player& p, int note, int vel, int rr, float64 hostRate)
+    {
+        p.active = false;
+        p.region = -1;
+        if (! hasRegions()) return;
+        let idx = selectRegion (note, vel, rr);
+        if (idx < 0) return;
+        p.region  = idx;
+        p.readPos = float64 (regions.at(idx).offset);
+        p.inc     = readIncrement (regions.at(idx), note, hostRate);
+        p.gain    = float (std::levels::dBtoGain (float64 (regions.at(idx).volumeDb)));
+        p.looping = regions.at(idx).loopMode != 0;
+        p.active  = true;
+    }
+
+    // produce the next mono sample (linear interpolation + loop handling).
+    float nextSample (Player& p)
+    {
+        if (! p.active || p.region < 0 || ! hasRegions()) return 0.0f;
+        let idx = p.region;
+        let len = regions.at(idx).source.frames.size;
+        if (len <= 1) { p.active = false; return 0.0f; }
+
+        var pos = p.readPos;
+        let i0 = int (pos);
+        if (i0 >= len - 1)
+        {
+            if (! p.looping) { p.active = false; return 0.0f; }
+        }
+
+        let i0c = i0 % len;
+        let i1c = (i0 + 1) % len;
+        let frac = float (pos - float64 (i0));
+        let a = regions.at(idx).source.frames.at (i0c);
+        let b = regions.at(idx).source.frames.at (i1c);
+        let s = (a * (1.0f - frac) + b * frac) * p.gain;
+
+        p.readPos += p.inc;
+
+        // loop wrap
+        if (p.looping)
+        {
+            let ls = float64 (regions.at(idx).loopStart);
+            let le = float64 (regions.at(idx).loopEnd);
+            if (le > ls && p.readPos >= le)
+                p.readPos = ls + (p.readPos - le);
+        }
+        return s;
+    }
+}
+
+/*
+    INTEGRATION NOTE (for the sample-enabled build of OrchesTronDSP.cmajor)
+    ----------------------------------------------------------------------
+    1. Add a `orchestron::sampler::Player sampler;` field to `Voice`.
+    2. In `event midiIn` note-on:
+           orchestron::sampler::startNote (voices.at(v).sampler,
+                                           nn, msg.getVelocity(),
+                                           roundRobinCounter, processor.frequency);
+           roundRobinCounter += 1;
+    3. In the voice render loop, replace (or blend with) the ensemble source:
+           let sampled = orchestron::sampler::nextSample (voices.at(i).sampler);
+           vsig = lerp (vsig, sampled, sampleBlend);   // sampleBlend = a new param
+       The sampled signal then flows through the SAME per-voice filter, amp env,
+       global ring buffer and granular cloud — so granular/texture/FX all apply to
+       the VCSL material unchanged.
+    4. `param1 Engine` gains a "Sampler" entry; the ensemble stays as the
+       always-available fallback when `regions.size == 0`.
+*/

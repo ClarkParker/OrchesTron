@@ -1,0 +1,19 @@
+# Sample content is never committed — OrchesTron references SFZ/VCSL material,
+# it does not vendor it. Drop your wavs under samples/ locally.
+samples/
+*.wav
+*.flac
+*.aif
+*.aiff
+
+# generated import artefacts (regenerate with tools/sfz_to_orchestron.py)
+externals.generated.json
+regions.generated.json
+
+# build / OS junk
+build/
+dist/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

@@ -1,0 +1,19 @@
+{
+  "CmajorVersion": 1,
+  "ID": "net.orchestron.orchestron",
+  "version": "0.1.0-beta",
+  "name": "OrchesTron",
+  "description": "Sample-ready texture & pad instrument — ensemble + granular core, SFZ/VCSL multisample import pending Amorph external-sample binding.",
+  "category": "instrument",
+  "manufacturer": "OrchesTron",
+  "isInstrument": true,
+  "source": [
+    "dsp/OrchesTronDSP.cmajor"
+  ],
+  "view": {
+    "src": "ui/OrchesTronUI.js",
+    "width": 920,
+    "height": 560,
+    "resizable": true
+  }
+}
